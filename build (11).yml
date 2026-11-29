@@ -1,0 +1,1115 @@
+name: Build YEG DPI
+
+on:
+  push:
+    paths-ignore:
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Android SDK hazirla
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=sdkmanager
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: YEG DPI projesini olustur (kendi motorumuz)
+        run: |
+          mkdir -p yeg
+          cat > yeg/settings.gradle.kts <<'YEGEOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "YEGDPI"
+          include(":app")
+          YEGEOF
+          mkdir -p yeg
+          cat > yeg/build.gradle.kts <<'YEGEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          YEGEOF
+          mkdir -p yeg
+          cat > yeg/gradle.properties <<'YEGEOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          YEGEOF
+          mkdir -p yeg/app
+          cat > yeg/app/build.gradle.kts <<'YEGEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.yeg.dpi"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.yeg.dpi"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 9
+                  versionName = "3.6"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              signingConfigs {
+                  create("yeg") {
+                      storeFile = file("yeg.keystore")
+                      storePassword = "android"
+                      keyAlias = "yegkey"
+                      keyPassword = "android"
+                  }
+              }
+              buildTypes {
+                  getByName("debug") { signingConfig = signingConfigs.getByName("yeg") }
+              }
+          }
+          dependencies {
+              implementation("com.wireguard.android:tunnel:1.0.20230706")
+          }
+          YEGEOF
+          mkdir -p yeg/app/src/main
+          cat > yeg/app/src/main/AndroidManifest.xml <<'YEGEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application
+                  android:label="YEG DPI"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".DpiVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService"/>
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          YEGEOF
+          mkdir -p yeg/app/src/main/kotlin/com/yeg/dpi
+          cat > yeg/app/src/main/kotlin/com/yeg/dpi/DpiVpnService.kt <<'YEGEOF'
+          package com.yeg.dpi
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.io.OutputStream
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.HttpURLConnection
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.net.SocketTimeoutException
+          import java.net.URL
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Executors
+          import java.util.concurrent.LinkedBlockingQueue
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.locks.ReentrantLock
+          import kotlin.concurrent.thread
+          import kotlin.random.Random
+
+          class DpiVpnService : VpnService() {
+
+              companion object {
+                  @Volatile var active = false
+                  private const val MASK = 0xFFFFFFFFL
+                  private const val FIN = 1
+                  private const val SYN = 2
+                  private const val RST = 4
+                  private const val PSH = 8
+                  private const val ACK = 16
+                  private const val MSS_OUT = 1460
+                  private const val DNS_TTL = 300000L
+                  private val EMPTY = ByteArray(0)
+              }
+
+              class Conn(
+                  val src: ByteArray, val dst: ByteArray,
+                  val sport: Int, val dport: Int,
+                  @Volatile var clientNext: Long, val isn: Long
+              ) {
+                  @Volatile var serverSeq = 0L
+                  @Volatile var acked = 0L
+                  @Volatile var ackOut = clientNext
+                  @Volatile var win = 65535
+                  @Volatile var cws = -1
+                  @Volatile var mss = 1460
+                  @Volatile var established = false
+                  @Volatile var finRecvd = false
+                  @Volatile var readerDone = false
+                  @Volatile var waiting = false
+                  @Volatile var last = System.currentTimeMillis()
+                  @Volatile var sock: Socket? = null
+                  val queue = LinkedBlockingQueue<ByteArray>()
+                  val lk = ReentrantLock()
+                  val cond = lk.newCondition()
+                  fun wake() {
+                      if (waiting) { lk.lock(); try { cond.signalAll() } finally { lk.unlock() } }
+                  }
+                  fun close() {
+                      try { sock?.close() } catch (_: Exception) {}
+                      queue.offer(ByteArray(0))
+                      wake()
+                  }
+              }
+
+              class UConn(
+                  val sock: DatagramSocket, val src: ByteArray, val dst: ByteArray,
+                  val sport: Int, val dport: Int
+              ) {
+                  @Volatile var last = System.currentTimeMillis()
+              }
+
+              private var tun: ParcelFileDescriptor? = null
+              private var out: FileOutputStream? = null
+              private val conns = ConcurrentHashMap<String, Conn>()
+              private val udps = ConcurrentHashMap<String, UConn>()
+              private val dnsCache = ConcurrentHashMap<String, Pair<Long, ByteArray>>()
+              private val pool = Executors.newCachedThreadPool()
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") { stopVpn(); return START_NOT_STICKY }
+                  if (!active) startVpn()
+                  return START_STICKY
+              }
+
+              override fun onRevoke() { stopVpn() }
+              override fun onDestroy() { stopVpn(); super.onDestroy() }
+
+              private fun startVpn() {
+                  val b = Builder().setSession("YEG DPI").setMtu(1500).setBlocking(true)
+                      .addAddress("10.8.0.2", 32).addRoute("0.0.0.0", 0)
+                      .addAddress("fd00:8::2", 128).addRoute("::", 0)
+                      .addDnsServer("8.8.8.8")
+                  val sel = getSharedPreferences("yeg", 0).getStringSet("apps", emptySet()) ?: emptySet()
+                  var added = 0
+                  for (a in sel) { try { b.addAllowedApplication(a); added++ } catch (_: Exception) {} }
+                  if (added == 0) { try { b.addDisallowedApplication(packageName) } catch (_: Exception) {} }
+                  val t = b.establish() ?: return
+                  tun = t
+                  out = FileOutputStream(t.fileDescriptor)
+                  active = true
+                  val inp = FileInputStream(t.fileDescriptor)
+                  thread { readLoop(inp) }
+                  thread {
+                      while (active) {
+                          try { Thread.sleep(30000) } catch (_: Exception) {}
+                          val now = System.currentTimeMillis()
+                          for ((k, c) in conns) if (now - c.last > 180000) { c.close(); conns.remove(k) }
+                          for ((k, u) in udps) if (now - u.last > 90000) {
+                              try { u.sock.close() } catch (_: Exception) {}
+                              udps.remove(k)
+                          }
+                          if (dnsCache.size > 500) dnsCache.clear()
+                      }
+                  }
+              }
+
+              private fun stopVpn() {
+                  active = false
+                  for (c in conns.values) c.close()
+                  conns.clear()
+                  for (u in udps.values) { try { u.sock.close() } catch (_: Exception) {} }
+                  udps.clear()
+                  try { tun?.close() } catch (_: Exception) {}
+                  tun = null
+                  stopSelf()
+              }
+
+              private fun readLoop(inp: FileInputStream) {
+                  val buf = ByteArray(32767)
+                  while (active) {
+                      val n = try { inp.read(buf) } catch (_: Exception) { break }
+                      if (n < 0) break
+                      if (n == 0) continue
+                      try { handlePacket(buf.copyOf(n)) } catch (_: Exception) {}
+                  }
+              }
+
+              // ---------- paket isleme ----------
+
+              private fun handlePacket(p: ByteArray) {
+                  if ((p[0].toInt() shr 4) != 4) return
+                  val ihl = (p[0].toInt() and 15) * 4
+                  val proto = p[9].toInt() and 255
+                  val total = u16(p, 2)
+                  val src = p.copyOfRange(12, 16)
+                  val dst = p.copyOfRange(16, 20)
+                  if (proto == 6) tcp(p, ihl, total, src, dst)
+                  else if (proto == 17) udp(p, ihl, src, dst)
+              }
+
+              private fun parseOpts(p: ByteArray, start: Int, end: Int, c: Conn) {
+                  var i = start
+                  while (i < end && i < p.size) {
+                      val k = p[i].toInt() and 255
+                      if (k == 0) break
+                      if (k == 1) { i++; continue }
+                      if (i + 1 >= end) break
+                      val l = p[i + 1].toInt() and 255
+                      if (l < 2) break
+                      if (k == 2 && l == 4) c.mss = minOf(u16(p, i + 2), MSS_OUT)
+                      if (k == 3 && l == 3) c.cws = minOf(p[i + 2].toInt() and 255, 14)
+                      i += l
+                  }
+              }
+
+              private fun tcp(p: ByteArray, ihl: Int, total: Int, src: ByteArray, dst: ByteArray) {
+                  val sp = u16(p, ihl)
+                  val dp = u16(p, ihl + 2)
+                  val seq = u32(p, ihl + 4)
+                  val ack = u32(p, ihl + 8)
+                  val off = ((p[ihl + 12].toInt() and 255) shr 4) * 4
+                  val fl = p[ihl + 13].toInt() and 255
+                  val plen = total - ihl - off
+                  val key = "$sp>${ip(dst)}:$dp"
+                  val c = conns[key]
+
+                  if ((fl and RST) != 0) { c?.close(); conns.remove(key); return }
+
+                  if ((fl and SYN) != 0 && (fl and ACK) == 0) {
+                      if (c != null) return
+                      val nc = Conn(src, dst, sp, dp, (seq + 1) and MASK, Random.nextLong(1, MASK))
+                      parseOpts(p, ihl + 20, ihl + off, nc)
+                      conns[key] = nc
+                      pool.execute {
+                          try {
+                              val s = Socket()
+                              s.tcpNoDelay = true
+                              s.receiveBufferSize = 1048576
+                              s.sendBufferSize = 1048576
+                              s.connect(InetSocketAddress(InetAddress.getByAddress(dst), dp), 8000)
+                              nc.sock = s
+                              nc.serverSeq = (nc.isn + 1) and MASK
+                              nc.acked = nc.serverSeq
+                              nc.established = true
+                              sendTcp(nc, nc.isn, nc.clientNext, SYN or ACK, EMPTY, 0, 0, true)
+                              startWriter(nc, key)
+                              startReader(nc, key)
+                          } catch (_: Exception) {
+                              sendTcp(nc, 0, nc.clientNext, RST or ACK, EMPTY, 0, 0, false)
+                              conns.remove(key)
+                          }
+                      }
+                      return
+                  }
+
+                  if (c == null || !c.established) return
+                  c.last = System.currentTimeMillis()
+                  if ((fl and ACK) != 0) {
+                      c.acked = ack
+                      c.win = u16(p, ihl + 14) shl (if (c.cws >= 0) c.cws else 0)
+                      c.wake()
+                  }
+
+                  if (plen > 0) {
+                      if (seq == c.clientNext) {
+                          c.queue.put(p.copyOfRange(ihl + off, ihl + off + plen))
+                          c.clientNext = (c.clientNext + plen) and MASK
+                      } else {
+                          sendTcp(c, c.serverSeq, c.ackOut, ACK, EMPTY, 0, 0, false)
+                      }
+                  }
+                  if ((fl and FIN) != 0 && !c.finRecvd && ((seq + maxOf(plen, 0)) and MASK) == c.clientNext) {
+                      c.finRecvd = true
+                      c.clientNext = (c.clientNext + 1) and MASK
+                      c.queue.put(EMPTY)
+                      maybeClose(c, key)
+                  }
+              }
+
+              private fun maybeClose(c: Conn, key: String) {
+                  if (c.readerDone && c.finRecvd) { c.close(); conns.remove(key) }
+              }
+
+              // ---------- uzak sunucudan telefona ----------
+
+              private fun waitWindow(c: Conn) {
+                  if (((c.serverSeq - c.acked) and MASK) < maxOf(c.win, c.mss)) return
+                  c.lk.lock()
+                  try {
+                      c.waiting = true
+                      var w = 0
+                      while (((c.serverSeq - c.acked) and MASK) >= maxOf(c.win, c.mss) && w < 400 && active) {
+                          c.cond.await(25, TimeUnit.MILLISECONDS)
+                          w++
+                      }
+                  } finally {
+                      c.waiting = false
+                      c.lk.unlock()
+                  }
+              }
+
+              private fun startReader(c: Conn, key: String) {
+                  pool.execute {
+                      try {
+                          val inp = c.sock!!.getInputStream()
+                          val buf = ByteArray(131072)
+                          while (true) {
+                              val n = inp.read(buf)
+                              if (n < 0) break
+                              var o = 0
+                              while (o < n) {
+                                  val len = minOf(c.mss, n - o)
+                                  waitWindow(c)
+                                  val fl = if (o + len >= n) (PSH or ACK) else ACK
+                                  sendTcp(c, c.serverSeq, c.ackOut, fl, buf, o, len, false)
+                                  c.serverSeq = (c.serverSeq + len) and MASK
+                                  o += len
+                              }
+                              c.last = System.currentTimeMillis()
+                          }
+                          sendTcp(c, c.serverSeq, c.ackOut, FIN or ACK, EMPTY, 0, 0, false)
+                          c.serverSeq = (c.serverSeq + 1) and MASK
+                          c.readerDone = true
+                          maybeClose(c, key)
+                      } catch (_: Exception) {
+                          sendTcp(c, c.serverSeq, c.ackOut, RST or ACK, EMPTY, 0, 0, false)
+                          c.close(); conns.remove(key)
+                      }
+                  }
+              }
+
+              // ---------- telefondan uzak sunucuya (DPI bypass burada) ----------
+
+              private fun ackData(c: Conn, n: Int) {
+                  c.ackOut = (c.ackOut + n) and MASK
+                  sendTcp(c, c.serverSeq, c.ackOut, ACK, EMPTY, 0, 0, false)
+              }
+
+              private fun ackFin(c: Conn) {
+                  if (c.finRecvd) {
+                      c.ackOut = c.clientNext
+                      sendTcp(c, c.serverSeq, c.ackOut, ACK, EMPTY, 0, 0, false)
+                  }
+              }
+
+              private fun startWriter(c: Conn, key: String) {
+                  pool.execute {
+                      try {
+                          val o = c.sock!!.getOutputStream()
+                          var d = c.queue.take()
+                          if (d.isEmpty()) { c.sock!!.shutdownOutput(); ackFin(c); return@execute }
+                          var fin = false
+                          if (d.size > 5 && d[0].toInt() == 0x16) {
+                              val need = 5 + u16(d, 3)
+                              while (d.size < need) {
+                                  val n = c.queue.take()
+                                  if (n.isEmpty()) { fin = true; break }
+                                  d += n
+                              }
+                          }
+                          sendSplit(o, d)
+                          ackData(c, d.size)
+                          if (fin) { c.sock!!.shutdownOutput(); ackFin(c); return@execute }
+                          while (true) {
+                              val x = c.queue.take()
+                              if (x.isEmpty()) { c.sock!!.shutdownOutput(); ackFin(c); break }
+                              o.write(x); o.flush()
+                              ackData(c, x.size)
+                          }
+                      } catch (_: Exception) { c.close() }
+                  }
+              }
+
+              private fun sendSplit(o: OutputStream, d: ByteArray) {
+                  val cut = if (d.size > 5 && d[0].toInt() == 0x16) sniCut(d) else 0
+                  if (cut in 1 until d.size) {
+                      o.write(d, 0, cut); o.flush()
+                      Thread.sleep(2)
+                      o.write(d, cut, d.size - cut); o.flush()
+                  } else {
+                      o.write(d); o.flush()
+                  }
+              }
+
+              private fun sniCut(d: ByteArray): Int {
+                  try {
+                      var p = 5 + 4 + 2 + 32
+                      p += 1 + (d[p].toInt() and 255)
+                      p += 2 + u16(d, p)
+                      p += 1 + (d[p].toInt() and 255)
+                      val end = p + 2 + u16(d, p)
+                      p += 2
+                      while (p + 4 <= end) {
+                          val t = u16(d, p)
+                          val l = u16(d, p + 2)
+                          if (t == 0) return p + 9 + u16(d, p + 7) / 2
+                          p += 4 + l
+                      }
+                  } catch (_: Exception) {}
+                  return 1
+              }
+
+              // ---------- UDP: DNS (DoH + onbellek) ve oyun trafigi ----------
+
+              private fun udp(p: ByteArray, ihl: Int, src: ByteArray, dst: ByteArray) {
+                  val sp = u16(p, ihl)
+                  val dp = u16(p, ihl + 2)
+                  val len = u16(p, ihl + 4)
+                  if (len < 8 || ihl + len > p.size) return
+                  val q = p.copyOfRange(ihl + 8, ihl + len)
+                  if (dp == 53) {
+                      pool.execute {
+                          val r = dnsQuery(q, dst) ?: return@execute
+                          val up = ByteArray(28 + r.size)
+                          ipHeader(up, 8 + r.size, 17, dst, src)
+                          w16(up, 20, dp); w16(up, 22, sp); w16(up, 24, 8 + r.size); w16(up, 26, 0)
+                          System.arraycopy(r, 0, up, 28, r.size)
+                          write(up)
+                      }
+                      return
+                  }
+                  if (dp == 443) return
+                  val key = "$sp>${ip(dst)}:$dp"
+                  val u = getUdp(key, src, dst, sp, dp) ?: return
+                  u.last = System.currentTimeMillis()
+                  try { u.sock.send(DatagramPacket(q, q.size)) } catch (_: Exception) {}
+              }
+
+              private fun getUdp(key: String, src: ByteArray, dst: ByteArray, sp: Int, dp: Int): UConn? {
+                  val old = udps[key]
+                  if (old != null) return old
+                  return try {
+                      val sock = DatagramSocket()
+                      sock.connect(InetSocketAddress(InetAddress.getByAddress(dst), dp))
+                      val nu = UConn(sock, src, dst, sp, dp)
+                      udps[key] = nu
+                      pool.execute { udpReader(nu, key) }
+                      nu
+                  } catch (_: Exception) { null }
+              }
+
+              private fun udpReader(u: UConn, key: String) {
+                  val buf = ByteArray(2048)
+                  try {
+                      u.sock.soTimeout = 30000
+                      while (active) {
+                          val r = DatagramPacket(buf, buf.size)
+                          try {
+                              u.sock.receive(r)
+                          } catch (_: SocketTimeoutException) {
+                              if (System.currentTimeMillis() - u.last > 60000) break else continue
+                          }
+                          if (r.length > 1472) continue
+                          u.last = System.currentTimeMillis()
+                          val up = ByteArray(28 + r.length)
+                          ipHeader(up, 8 + r.length, 17, u.dst, u.src)
+                          w16(up, 20, u.dport); w16(up, 22, u.sport); w16(up, 24, 8 + r.length); w16(up, 26, 0)
+                          System.arraycopy(buf, 0, up, 28, r.length)
+                          write(up)
+                      }
+                  } catch (_: Exception) {}
+                  try { u.sock.close() } catch (_: Exception) {}
+                  udps.remove(key)
+              }
+
+              private fun dnsQuery(q: ByteArray, dst: ByteArray): ByteArray? {
+                  if (q.size < 12) return null
+                  val ck = String(q, 2, q.size - 2, Charsets.ISO_8859_1)
+                  val hit = dnsCache[ck]
+                  if (hit != null && System.currentTimeMillis() - hit.first < DNS_TTL) {
+                      val r = hit.second.copyOf()
+                      r[0] = q[0]; r[1] = q[1]
+                      return r
+                  }
+                  var res: ByteArray? = null
+                  try {
+                      val c = URL("https://8.8.8.8/dns-query").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.doOutput = true
+                      c.connectTimeout = 3000
+                      c.readTimeout = 3000
+                      c.setRequestProperty("Content-Type", "application/dns-message")
+                      c.setRequestProperty("Accept", "application/dns-message")
+                      c.outputStream.use { it.write(q) }
+                      if (c.responseCode == 200) res = c.inputStream.use { it.readBytes() }
+                  } catch (_: Exception) {}
+                  if (res == null) {
+                      res = try {
+                          val s = DatagramSocket()
+                          s.soTimeout = 3000
+                          s.send(DatagramPacket(q, q.size, InetAddress.getByAddress(dst), 53))
+                          val b = ByteArray(4096)
+                          val r = DatagramPacket(b, b.size)
+                          s.receive(r); s.close()
+                          b.copyOf(r.length)
+                      } catch (_: Exception) { null }
+                  }
+                  val r = res ?: return null
+                  if (r.size >= 12 && (r[3].toInt() and 15) == 0) dnsCache[ck] = Pair(System.currentTimeMillis(), r)
+                  return r
+              }
+
+              // ---------- paket olusturma ----------
+
+              private fun sendTcp(
+                  c: Conn, seq: Long, ack: Long, flags: Int,
+                  data: ByteArray, doff: Int, dlen: Int, syn: Boolean
+              ) {
+                  val opt = if (syn) (if (c.cws >= 0) 8 else 4) else 0
+                  val tl = 20 + opt + dlen
+                  val p = ByteArray(20 + tl)
+                  ipHeader(p, tl, 6, c.dst, c.src)
+                  val t = 20
+                  w16(p, t, c.dport); w16(p, t + 2, c.sport)
+                  w32(p, t + 4, seq); w32(p, t + 8, ack)
+                  p[t + 12] = (((20 + opt) / 4) shl 4).toByte()
+                  p[t + 13] = flags.toByte()
+                  w16(p, t + 14, 65535)
+                  if (syn) {
+                      p[t + 20] = 2; p[t + 21] = 4; w16(p, t + 22, MSS_OUT)
+                      if (opt == 8) { p[t + 24] = 1; p[t + 25] = 3; p[t + 26] = 3; p[t + 27] = 0 }
+                  }
+                  if (dlen > 0) System.arraycopy(data, doff, p, t + 20 + opt, dlen)
+                  val init = (u16(c.dst, 0) + u16(c.dst, 2) + u16(c.src, 0) + u16(c.src, 2) + 6 + tl).toLong()
+                  w16(p, t + 16, csum(p, t, tl, init))
+                  write(p)
+              }
+
+              private fun ipHeader(p: ByteArray, payload: Int, proto: Int, src: ByteArray, dst: ByteArray) {
+                  p[0] = 0x45
+                  w16(p, 2, 20 + payload)
+                  p[6] = 0x40
+                  p[8] = 64
+                  p[9] = proto.toByte()
+                  System.arraycopy(src, 0, p, 12, 4)
+                  System.arraycopy(dst, 0, p, 16, 4)
+                  w16(p, 10, csum(p, 0, 20, 0))
+              }
+
+              private fun write(p: ByteArray) {
+                  val o = out ?: return
+                  try { synchronized(o) { o.write(p) } } catch (_: Exception) {}
+              }
+
+              private fun csum(b: ByteArray, off: Int, len: Int, init: Long): Int {
+                  var s = init
+                  var i = off
+                  val end = off + len
+                  while (i + 1 < end) { s += u16(b, i); i += 2 }
+                  if (i < end) s += (b[i].toInt() and 255) shl 8
+                  while ((s shr 16) != 0L) s = (s and 0xFFFF) + (s shr 16)
+                  return (s.inv() and 0xFFFF).toInt()
+              }
+
+              private fun u16(b: ByteArray, i: Int) = ((b[i].toInt() and 255) shl 8) or (b[i + 1].toInt() and 255)
+              private fun u32(b: ByteArray, i: Int) =
+                  ((b[i].toLong() and 255) shl 24) or ((b[i + 1].toLong() and 255) shl 16) or
+                  ((b[i + 2].toLong() and 255) shl 8) or (b[i + 3].toLong() and 255)
+              private fun w16(b: ByteArray, i: Int, v: Int) { b[i] = (v shr 8).toByte(); b[i + 1] = v.toByte() }
+              private fun w32(b: ByteArray, i: Int, v: Long) {
+                  b[i] = (v shr 24).toByte(); b[i + 1] = (v shr 16).toByte(); b[i + 2] = (v shr 8).toByte(); b[i + 3] = v.toByte()
+              }
+              private fun ip(b: ByteArray) = b.joinToString(".") { (it.toInt() and 255).toString() }
+          }
+          YEGEOF
+          mkdir -p yeg/app/src/main/kotlin/com/yeg/dpi
+          cat > yeg/app/src/main/kotlin/com/yeg/dpi/Wg.kt <<'YEGEOF'
+          package com.yeg.dpi
+
+          import android.content.Context
+          import com.wireguard.android.backend.GoBackend
+          import com.wireguard.android.backend.Tunnel
+          import com.wireguard.config.Config
+          import java.io.ByteArrayInputStream
+
+          object Wg {
+              private var be: GoBackend? = null
+
+              private val tunnel = object : Tunnel {
+                  override fun getName(): String = "yegvpn"
+                  override fun onStateChange(newState: Tunnel.State) {}
+              }
+
+              @Synchronized
+              private fun backend(ctx: Context): GoBackend =
+                  be ?: GoBackend(ctx.applicationContext).also { be = it }
+
+              fun parse(text: String): Config =
+                  Config.parse(ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)))
+
+              fun start(ctx: Context, text: String) {
+                  backend(ctx).setState(tunnel, Tunnel.State.UP, parse(text))
+              }
+
+              fun stop(ctx: Context) {
+                  backend(ctx).setState(tunnel, Tunnel.State.DOWN, null)
+              }
+
+              fun isUp(ctx: Context): Boolean = try {
+                  backend(ctx).getState(tunnel) == Tunnel.State.UP
+              } catch (e: Throwable) {
+                  false
+              }
+          }
+          YEGEOF
+          cat > yeg/app/src/main/kotlin/com/yeg/dpi/MainActivity.kt <<'YEGEOF'
+          package com.yeg.dpi
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.net.VpnService
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              companion object {
+                  private const val ADMIN_PASSWORD = "yasin@44"
+                  private const val RC_VPN = 1
+                  private const val RC_FILE = 3
+                  private const val BG = "#141C46"
+              }
+
+              private lateinit var root: FrameLayout
+              private lateinit var btn: Button
+              private lateinit var status: TextView
+              private lateinit var appsBtn: Button
+              private lateinit var modeBtn: Button
+              private lateinit var wgBtn: Button
+              private lateinit var note: TextView
+
+              private fun prefs() = getSharedPreferences("yeg", 0)
+              private fun mode(): String = prefs().getString("mode", "dpi") ?: "dpi"
+              private fun wgText(): String = prefs().getString("wg", "") ?: ""
+              private fun isOn(): Boolean = DpiVpnService.active || Wg.isUp(this)
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  root = FrameLayout(this)
+                  root.setBackgroundColor(Color.parseColor(BG))
+                  setContentView(root)
+                  showHome()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun showHome() {
+                  val l = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(64, 64, 64, 64)
+                  }
+                  val title = TextView(this).apply {
+                      text = "YEG DPI"; textSize = 40f; setTextColor(Color.WHITE)
+                      typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                  }
+                  val ver = TextView(this).apply {
+                      text = "v3.6"; textSize = 14f; setTextColor(Color.parseColor("#78DCFF")); gravity = Gravity.CENTER
+                  }
+                  status = TextView(this).apply {
+                      textSize = 20f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setPadding(0, 80, 0, 40)
+                  }
+                  btn = Button(this).apply { textSize = 18f; setOnClickListener { toggle() } }
+                  modeBtn = Button(this).apply {
+                      textSize = 14f
+                      setOnClickListener {
+                          if (isOn()) {
+                              Toast.makeText(this@MainActivity, "Önce DURDUR'a bas", Toast.LENGTH_SHORT).show()
+                          } else {
+                              prefs().edit().putString("mode", if (mode() == "wg") "dpi" else "wg").apply()
+                              refresh()
+                          }
+                      }
+                  }
+                  appsBtn = Button(this).apply { textSize = 14f; setOnClickListener { pickApps() } }
+                  wgBtn = Button(this).apply { textSize = 14f; setOnClickListener { wgDialog() } }
+                  val adminBtn = Button(this).apply { text = "Yönetici Paneli"; textSize = 14f; setOnClickListener { askAdmin() } }
+                  note = TextView(this).apply {
+                      textSize = 13f; setTextColor(Color.parseColor("#9AA3D6")); gravity = Gravity.CENTER; setPadding(0, 60, 0, 0)
+                  }
+                  l.addView(title); l.addView(ver); l.addView(status); l.addView(btn)
+                  l.addView(modeBtn); l.addView(appsBtn); l.addView(wgBtn); l.addView(adminBtn); l.addView(note)
+                  val sv = ScrollView(this).apply { isFillViewport = true }
+                  sv.addView(l, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+                  root.removeAllViews()
+                  root.addView(sv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val on = isOn()
+                  val wg = mode() == "wg"
+                  status.text = if (on) "● Bağlı" else "○ Kapalı"
+                  btn.text = if (on) "DURDUR" else "BAŞLAT"
+                  modeBtn.text = if (wg) "Mod: WireGuard (IP değişir)" else "Mod: YEG DPI (engel aşma)"
+                  wgBtn.text = if (wgText().isEmpty()) "WireGuard ayarı ekle" else "WireGuard ayarı: kayıtlı ✓"
+                  note.text = if (wg) "Trafik WireGuard sunucusu üzerinden geçer,\nIP adresin değişir."
+                              else "Wi-Fi ve mobil veride çalışır.\nTrafiğin hiçbir sunucuya gitmez."
+                  val n = (prefs().getStringSet("apps", emptySet()) ?: emptySet()).size
+                  appsBtn.text = if (n == 0) "Uygulama seç (hepsi)" else "Uygulama seç ($n seçili)"
+              }
+
+              // ---------- WIREGUARD AYARI ----------
+              private fun wgDialog() {
+                  val et = EditText(this).apply {
+                      hint = "WireGuard .conf içeriğini buraya yapıştır"
+                      minLines = 6
+                      gravity = Gravity.TOP
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                  }
+                  val box = LinearLayout(this).apply { setPadding(32, 16, 32, 0) }
+                  box.addView(et, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                  AlertDialog.Builder(this)
+                      .setTitle("WireGuard ayarı")
+                      .setView(box)
+                      .setPositiveButton("Kaydet") { _, _ -> saveWg(et.text.toString()) }
+                      .setNeutralButton("Dosyadan seç") { _, _ ->
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                          startActivityForResult(i, RC_FILE)
+                      }
+                      .setNegativeButton("İptal", null)
+                      .show()
+              }
+
+              private fun saveWg(text: String) {
+                  try {
+                      Wg.parse(text)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Geçersiz ayar: " + e.message, Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  prefs().edit().putString("wg", text).apply()
+                  Toast.makeText(this, "WireGuard ayarı kaydedildi", Toast.LENGTH_SHORT).show()
+                  refresh()
+              }
+
+              private fun withApps(text: String): String {
+                  val sel = prefs().getStringSet("apps", emptySet()) ?: emptySet()
+                  val clean = text.lines()
+                      .filterNot { it.trim().startsWith("IncludedApplications") || it.trim().startsWith("ExcludedApplications") }
+                      .joinToString("\n")
+                  if (sel.isEmpty()) return clean
+                  val idx = clean.indexOf("[Interface]")
+                  if (idx < 0) return clean
+                  val end = idx + "[Interface]".length
+                  return clean.substring(0, end) + "\nIncludedApplications = " + sel.joinToString(", ") + clean.substring(end)
+              }
+
+              // ---------- YÖNETİCİ PANELİ ----------
+              private fun askAdmin() {
+                  val et = EditText(this).apply {
+                      hint = "Yönetici şifresi"
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Yönetici Paneli")
+                      .setView(et)
+                      .setPositiveButton("Aç") { _, _ ->
+                          if (et.text.toString() == ADMIN_PASSWORD) showAdmin()
+                          else Toast.makeText(this, "Şifre yanlış", Toast.LENGTH_SHORT).show()
+                      }
+                      .setNegativeButton("İptal", null)
+                      .show()
+              }
+
+              private fun showAdmin() {
+                  val pm = packageManager
+                  val sel = prefs().getStringSet("apps", emptySet()) ?: emptySet()
+                  val names = sel.map { pkg ->
+                      try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { pkg }
+                  }.sorted()
+                  val endpoint = wgText().lines().firstOrNull { it.trim().startsWith("Endpoint") }?.trim() ?: "yok"
+
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor(BG))
+                      setPadding(48, 32, 48, 32)
+                  }
+                  val info = TextView(this).apply {
+                      setTextColor(Color.WHITE); textSize = 14f
+                      text = "Durum: " + (if (isOn()) "Bağlı" else "Kapalı") +
+                          "\nMod: " + (if (mode() == "wg") "WireGuard" else "YEG DPI") +
+                          "\nWireGuard: " + (if (wgText().isEmpty()) "ayar yok" else endpoint) +
+                          "\nSürüm: 3.6" +
+                          "\nCihaz: " + Build.MANUFACTURER + " " + Build.MODEL +
+                          "\nAndroid: " + Build.VERSION.RELEASE +
+                          "\n\nSeçili uygulamalar: " + (if (names.isEmpty()) "hepsi" else names.size.toString() + " adet") +
+                          (if (names.isEmpty()) "" else "\n• " + names.joinToString("\n• "))
+                  }
+                  val stop = Button(this).apply {
+                      text = "VPN'i durdur"
+                      setOnClickListener {
+                          if (isOn()) {
+                              stopAll()
+                              Toast.makeText(this@MainActivity, "Durduruldu", Toast.LENGTH_SHORT).show()
+                          } else {
+                              Toast.makeText(this@MainActivity, "Zaten kapalı", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+                  val reset = Button(this).apply {
+                      text = "Seçili uygulamaları sıfırla"
+                      setOnClickListener {
+                          prefs().edit().remove("apps").apply()
+                          refresh()
+                          Toast.makeText(this@MainActivity, "Sıfırlandı (hepsi)", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  val delWg = Button(this).apply {
+                      text = "WireGuard ayarını sil"
+                      setOnClickListener {
+                          if (isOn()) {
+                              Toast.makeText(this@MainActivity, "Önce VPN'i durdur", Toast.LENGTH_SHORT).show()
+                          } else {
+                              prefs().edit().remove("wg").apply()
+                              refresh()
+                              Toast.makeText(this@MainActivity, "Silindi", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+                  box.addView(info); box.addView(stop); box.addView(reset); box.addView(delWg)
+                  val sv = ScrollView(this)
+                  sv.addView(box)
+                  AlertDialog.Builder(this)
+                      .setTitle("Yönetici Paneli")
+                      .setView(sv)
+                      .setPositiveButton("Kapat", null)
+                      .show()
+              }
+
+              // ---------- UYGULAMA SEÇİCİ (arama kutulu) ----------
+              private fun pickApps() {
+                  val pm = packageManager
+                  val q = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(q, 0)
+                      .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                      .filter { it.first != packageName }
+                      .distinctBy { it.first }
+                      .sortedBy { it.second.lowercase() }
+                  val prefs = getSharedPreferences("yeg", 0)
+                  val cur = (prefs.getStringSet("apps", emptySet()) ?: emptySet()).toMutableSet()
+                  var shown = apps
+
+                  val search = EditText(this).apply {
+                      hint = "Uygulama ara..."
+                      setSingleLine()
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.parseColor("#9AA3D6"))
+                  }
+                  val list = ListView(this)
+                  list.choiceMode = ListView.CHOICE_MODE_MULTIPLE
+
+                  fun render(query: String) {
+                      val k = query.trim().lowercase()
+                      shown = if (k.isEmpty()) apps else apps.filter { it.second.lowercase().contains(k) }
+                      list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, shown.map { it.second })
+                      for (i in shown.indices) list.setItemChecked(i, shown[i].first in cur)
+                  }
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      val pkg = shown[pos].first
+                      if (list.isItemChecked(pos)) cur.add(pkg) else cur.remove(pkg)
+                  }
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { render(s?.toString() ?: "") }
+                      override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                      override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                  })
+                  render("")
+
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 16, 32, 0)
+                  }
+                  box.addView(search)
+                  box.addView(list, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      (resources.displayMetrics.heightPixels * 0.5).toInt()
+                  ))
+
+                  AlertDialog.Builder(this)
+                      .setTitle("Sadece seçilenler VPN'den geçsin")
+                      .setView(box)
+                      .setPositiveButton("Kaydet") { _, _ ->
+                          prefs.edit().putStringSet("apps", HashSet(cur)).apply()
+                          refresh()
+                          if (DpiVpnService.active) Toast.makeText(this, "Değişiklik için DURDUR, sonra BAŞLAT", Toast.LENGTH_LONG).show()
+                      }
+                      .setNegativeButton("Hepsi (sıfırla)") { _, _ ->
+                          prefs.edit().remove("apps").apply()
+                          refresh()
+                      }
+                      .show()
+              }
+
+              // ---------- VPN ----------
+              private fun toggle() {
+                  if (isOn()) {
+                      stopAll()
+                      return
+                  }
+                  if (mode() == "wg" && wgText().isEmpty()) {
+                      Toast.makeText(this, "Önce WireGuard ayarı ekle", Toast.LENGTH_LONG).show()
+                      wgDialog()
+                      return
+                  }
+                  val i = VpnService.prepare(this)
+                  if (i != null) startActivityForResult(i, RC_VPN) else begin()
+              }
+
+              private fun stopAll() {
+                  if (DpiVpnService.active) startService(Intent(this, DpiVpnService::class.java).setAction("STOP"))
+                  if (Wg.isUp(this)) {
+                      thread {
+                          try { Wg.stop(applicationContext) } catch (_: Exception) {}
+                          runOnUiThread { refresh() }
+                      }
+                  }
+                  btn.postDelayed({ refresh() }, 600)
+              }
+
+              private fun begin() {
+                  if (mode() == "wg") {
+                      val txt = withApps(wgText())
+                      btn.isEnabled = false
+                      thread {
+                          var err: String? = null
+                          try { Wg.start(applicationContext, txt) } catch (e: Exception) { err = e.message ?: e.toString() }
+                          runOnUiThread {
+                              btn.isEnabled = true
+                              if (err != null) Toast.makeText(this, "WireGuard hata: " + err, Toast.LENGTH_LONG).show()
+                              refresh()
+                          }
+                      }
+                  } else {
+                      startService(Intent(this, DpiVpnService::class.java))
+                      btn.postDelayed({ refresh() }, 800)
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+                  if (r == RC_VPN && c == RESULT_OK) begin()
+                  if (r == RC_FILE && c == RESULT_OK) {
+                      val uri = d?.data
+                      if (uri != null) {
+                          try {
+                              val t = contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+                              saveWg(t)
+                          } catch (e: Exception) {
+                              Toast.makeText(this, "Dosya okunamadı", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+          }
+          YEGEOF
+
+      - name: Simge olustur
+        run: |
+          pip install pillow
+          python3 - <<'PY'
+          import os
+          from PIL import Image
+          res = "yeg/app/src/main/res"
+          if os.path.exists("icon.png"):
+              im = Image.open("icon.png").convert("RGBA")
+          else:
+              im = Image.new("RGBA", (512, 512), (30, 30, 100, 255))
+          for d, px in {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}.items():
+              os.makedirs(f"{res}/mipmap-{d}", exist_ok=True)
+              im.resize((px, px), Image.LANCZOS).save(f"{res}/mipmap-{d}/ic_launcher.png")
+          PY
+
+      - name: Imza dosyasini hazirla
+        run: |
+          echo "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" | base64 -d > yeg/app/yeg.keystore
+
+      - name: APK derle
+        working-directory: yeg
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: APK'yi hazirla
+        run: cp yeg/app/build/outputs/apk/debug/app-debug.apk YEG-DPI.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YEG-DPI
+          path: YEG-DPI.apk
+
+      - name: GitHub Release olarak yayinla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v3.6-${{ github.run_number }}"
+          sum=$(sha256sum YEG-DPI.apk | cut -d' ' -f1)
+          cat > notes.md <<NOTES
+          ## YEG DPI v3.6
+
+          - WireGuard modu: Proton .conf ile gercek IP degisimi
+          - Sifreli yonetici paneli
+          - Uygulama secicide arama kutusu
+          - Hiz: buyuk soket tamponlari (1 MB), buyuk okuma blogu, uzun DNS onbellegi
+          - Hiz ve akicilik iyilestirmeleri, UDP/oyun destegi ve uygulama secici
+
+          SHA-256: $sum
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release create "$tag" YEG-DPI.apk --title "YEG DPI v3.6 ($tag)" \
+            --notes-file notes.md --repo "${{ github.repository }}"
